@@ -900,11 +900,16 @@ struct moe_cache_pins {
         return ptrs.empty();
     }
 
-    // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB (divided among GPUs on Windows)
+    // with -lm auto or -lm mlock (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads
     // returns the bytes newly pinned by this call
     size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings) {
         // -lm mmap and --no-host keep the weights pageable
-        if (model.load_mode() != LLAMA_LOAD_MODE_AUTO || model.no_host() || mappings.empty()) {
+        if ((model.load_mode() != LLAMA_LOAD_MODE_AUTO && model.load_mode() != LLAMA_LOAD_MODE_MLOCK) || model.no_host() || mappings.empty()) {
+            return 0;
+        }
+
+        const char * env_pin_limit = getenv("LLAMA_MOE_CACHE_PIN_LIMIT_MIB");
+        if (env_pin_limit != nullptr && *env_pin_limit != '\0' && std::strtoull(env_pin_limit, nullptr, 10) == 0) {
             return 0;
         }
 
@@ -951,13 +956,21 @@ struct moe_cache_pins {
             return 0;
         }
 
-        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
+        // pinned pages cannot be evicted, so with -lm auto pin at most half of the RAM and leave 4 GiB free
+        // with -lm mlock, the user explicitly requested locking weights in RAM, so allow up to ram_total - 4 GiB (or LLAMA_MOE_CACHE_PIN_LIMIT_MIB)
         // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
         size_t ram_free;
         size_t ram_total;
         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
         const size_t margin = 4ull*1024*1024*1024;
-        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
+        size_t budget = 0;
+        if (env_pin_limit != nullptr && *env_pin_limit != '\0') {
+            budget = std::strtoull(env_pin_limit, nullptr, 10) * 1024ull * 1024ull;
+        } else if (model.load_mode() == LLAMA_LOAD_MODE_MLOCK) {
+            budget = ram_total > margin ? ram_total - margin : 0;
+        } else {
+            budget = ram_total/2 > margin ? ram_total/2 - margin : 0;
+        }
 #ifdef _WIN32
         size_t n_dev = 0;
         for (const auto & d : model.devices) {
@@ -970,7 +983,9 @@ struct moe_cache_pins {
         }
 #endif
         const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
-        const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+        const size_t rem      = model.load_mode() == LLAMA_LOAD_MODE_MLOCK
+            ? (budget > tab.total_bytes ? budget - tab.total_bytes : 0)
+            : std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
 
         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
         // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy

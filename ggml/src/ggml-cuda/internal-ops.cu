@@ -605,8 +605,14 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
 
 static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
+    if (as.event_fill_done == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&as.event_fill_done, cudaEventDisableTiming));
+    }
     for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
-        cache_stream_wait(as, ctx.stream(), as.streams[i]);
+        if (as.streams[i] != nullptr) {
+            CUDA_CHECK(cudaEventRecord(as.event_fill_done, as.streams[i]));
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.event_fill_done, 0));
+        }
     }
     as.fills.clear();
 }
@@ -632,7 +638,11 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     }
 
     cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
-    cache_stream_wait(as, side, ctx.stream());
+    if (as.event_fill_start == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&as.event_fill_start, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(as.event_fill_start, ctx.stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(side, as.event_fill_start, 0));
     as.fills.push_back(dst);
 
     // the result is the list, in place
@@ -995,6 +1005,12 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     }
     if (event_call != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event_call));
+    }
+    if (event_fill_start != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(event_fill_start));
+    }
+    if (event_fill_done != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(event_fill_done));
     }
     for (cudaStream_t stream : streams) {
         if (stream != nullptr) {

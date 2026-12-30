@@ -711,7 +711,12 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
     const cache_state st = cache_state_init(dst, nullptr, dst, dst->src[2], dst->src[3], dst->src[4], dst->src[5]);
 
 #ifdef GGML_USE_HIP
-    cudaStream_t stream = ctx.stream();
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    cudaStream_t stream = cache_side_stream(as, 0);
+    if (as.fills.empty()) {
+        cache_stream_wait(as, stream, ctx.stream());
+    }
+    as.books.push_back(dst);
 #else
     ggml_cuda_internal_async & as = *ctx.internal_async;
     cudaStream_t stream = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS);
@@ -1088,7 +1093,11 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
         }
     }
     if (join && !as.books.empty()) {
+#if defined(GGML_USE_HIP)
+        cache_stream_wait(as, ctx.stream(), as.streams[0]);
+#else
         cache_stream_wait(as, ctx.stream(), as.streams[CUDA_CACHE_FILL_STREAMS]);
+#endif
         as.books.clear();
     }
 

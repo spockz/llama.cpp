@@ -3137,7 +3137,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = pimpl->groups[ig].dev.two_pass && !layer.biases && g.loras->empty();
+        const bool two_pass = pimpl->groups[ig].dev.two_pass && !layer.biases && !layer.overlap && g.loras->empty();
 
         llama_moe_cache_lookup res;
         res.il    = il;

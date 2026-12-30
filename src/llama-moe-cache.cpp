@@ -2076,8 +2076,8 @@ struct llama_moe_cache::impl {
         device & d = devices[g.id];
         g.dev.buf = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, no_alloc, "MoE cache state");
         g.dev.ok  = true;
-        // ROCm copies the misses on the stream of the graph (see ggml_cuda_internal_cache_fill), so a second pass only adds kernels
-        g.dev.two_pass = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend))), "ROCm") != 0;
+        // ROCm uses a high-priority async fill stream (see ggml_cuda_internal_cache_fill), so overlap misses with pass 1
+        g.dev.two_pass = true;
         if (no_alloc) {
             d.buf_size += ggml_backend_alloc_ctx_tensors_from_buft_size(g.dev.ctx.get(), d.buft);
         } else {

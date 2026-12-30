@@ -589,13 +589,52 @@ static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     return a->buffer == b->buffer && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
+#if defined(GGML_USE_HIP)
+static cudaEvent_t cache_hip_acquire_event(ggml_cuda_internal_async & as, cudaStream_t stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    if (status != cudaStreamCaptureStatusNone) {
+        if (as.hip_capture_idx >= as.hip_capture_events.size()) {
+            cudaEvent_t ev = nullptr;
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            as.hip_capture_events.push_back(ev);
+        }
+        return as.hip_capture_events[as.hip_capture_idx++];
+    }
+    const size_t n = as.hip_events.size();
+    for (size_t i = 0; i < n; ++i) {
+        const size_t idx = (as.hip_event_cursor + i) % n;
+        const cudaError_t err = cudaEventQuery(as.hip_events[idx]);
+        if (err == cudaSuccess) {
+            as.hip_event_cursor = (idx + 1) % n;
+            return as.hip_events[idx];
+        }
+        if (err != cudaErrorNotReady) {
+            CUDA_CHECK(err);
+        }
+        (void) cudaGetLastError(); // not ready is no error
+    }
+    cudaEvent_t ev = nullptr;
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+    as.hip_events.push_back(ev);
+    as.hip_event_cursor = 0;
+    return ev;
+}
+#endif
+
 // stream dst waits for the work that stream src got so far
 static void cache_stream_wait(ggml_cuda_internal_async & as, cudaStream_t dst, cudaStream_t src) {
+#if defined(GGML_USE_HIP)
+    cudaEvent_t ev = cache_hip_acquire_event(as, src);
+    CUDA_CHECK(cudaEventRecord(ev, src));
+    CUDA_CHECK(cudaStreamWaitEvent(dst, ev, 0));
+#else
     if (as.event == nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&as.event, cudaEventDisableTiming));
     }
     CUDA_CHECK(cudaEventRecord(as.event, src));
     CUDA_CHECK(cudaStreamWaitEvent(dst, as.event, 0));
+#endif
 }
 
 static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i) {
@@ -607,9 +646,15 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
 
 static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
+#if defined(GGML_USE_HIP)
+    if (!as.fills.empty() && as.streams[0] != nullptr) {
+        cache_stream_wait(as, ctx.stream(), as.streams[0]);
+    }
+#else
     for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
         cache_stream_wait(as, ctx.stream(), as.streams[i]);
     }
+#endif
     as.fills.clear();
 }
 
@@ -631,7 +676,12 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     }
 
 #ifdef GGML_USE_HIP
-    cudaStream_t stream = ctx.stream();
+    // single high-priority fill stream avoids ACE queue oversubscription and cross-stream event aliasing on HIP
+    cudaStream_t stream = cache_side_stream(as, 0);
+    if (as.fills.empty() || dst->src[0] != as.fills.back()) {
+        cache_stream_wait(as, stream, ctx.stream());
+    }
+    as.fills.push_back(dst);
 #else
     cudaStream_t stream = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
     cache_stream_wait(as, stream, ctx.stream());
@@ -992,9 +1042,18 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
 #endif // !defined(GGML_USE_MUSA)
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+#if defined(GGML_USE_HIP)
+    for (cudaEvent_t ev : hip_events) {
+        CUDA_CHECK(cudaEventDestroy(ev));
+    }
+    for (cudaEvent_t ev : hip_capture_events) {
+        CUDA_CHECK(cudaEventDestroy(ev));
+    }
+#else
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
     }
+#endif
     if (event_call != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event_call));
     }
@@ -1069,6 +1128,12 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
             }
         }
     }
+#if defined(GGML_USE_HIP)
+    if (node == nullptr) {
+        // end of graph/chunk capture or eager compute; captured events may be reused on the next capture
+        as.hip_capture_idx = 0;
+    }
+#endif
 #else
     GGML_UNUSED_VARS(ctx, node);
 #endif

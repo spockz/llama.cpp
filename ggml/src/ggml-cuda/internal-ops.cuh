@@ -17,6 +17,13 @@ struct ggml_cuda_internal_async {
     cudaStream_t streams[5] = {};
     cudaEvent_t  event      = nullptr;
     cudaEvent_t  event_call = nullptr; // the arguments of the last host call are in host memory
+#if defined(GGML_USE_HIP)
+    // HIP leaves re-recording an event with a pending recording undefined; pool events lazily instead
+    std::vector<cudaEvent_t> hip_events;
+    size_t                   hip_event_cursor = 0;
+    std::vector<cudaEvent_t> hip_capture_events;
+    size_t                   hip_capture_idx  = 0;
+#endif
 
     std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the stream after them

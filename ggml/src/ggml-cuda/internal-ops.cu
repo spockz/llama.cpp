@@ -67,7 +67,7 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 
 #define CUDA_CACHE_BLOCK_SIZE 256
 #ifdef GGML_USE_HIP
-#define CUDA_CACHE_FILL_BLOCKS 8
+#define CUDA_CACHE_FILL_BLOCKS 2
 #else
 #define CUDA_CACHE_FILL_BLOCKS 2
 #endif // GGML_USE_HIP

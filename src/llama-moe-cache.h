@@ -78,6 +78,8 @@ public:
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+    void build_prefetch(const llm_graph_context & g, int32_t il_cur, int32_t il_next, ggml_tensor * pred_ids,
+            ggml_tensor * up_next, ggml_tensor * down_next) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data

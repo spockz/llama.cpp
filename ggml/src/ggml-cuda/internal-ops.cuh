@@ -23,6 +23,8 @@ struct ggml_cuda_internal_async {
     size_t                   hip_event_cursor = 0;
     std::vector<cudaEvent_t> hip_capture_events;
     size_t                   hip_capture_idx  = 0;
+    cudaEvent_t              hip_fill_ev      = nullptr;
+    bool                     hip_pf_pending   = false;
 #endif
 
     std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams

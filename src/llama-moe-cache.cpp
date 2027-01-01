@@ -3184,6 +3184,50 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
 }
 
+void llama_moe_cache::build_prefetch(const llm_graph_context & g, int32_t il_cur, int32_t il_next, ggml_tensor * pred_ids,
+        ggml_tensor * up_next, ggml_tensor * down_next) const {
+    if (il_cur < 0 || il_next < 0 || il_next >= (int32_t) pimpl->layers.size() || pred_ids == nullptr) {
+        return;
+    }
+    const int32_t ig = pimpl->layers[il_next].ig;
+    if (ig < 0 || ig != pimpl->layers[il_cur].ig || !pimpl->groups[ig].dev.ok || !pimpl->lookup_in_graph(g, ig)) {
+        return;
+    }
+    const auto & gr = pimpl->groups[ig];
+    ggml_context * ctx0 = g.ctx0;
+    ggml_tensor * ids = ggml_is_contiguous(pred_ids) ? pred_ids : ggml_cont(ctx0, pred_ids);
+    ggml_tensor * args[] = { ids, gr.dev.map, gr.dev.lru, gr.dev.crf, gr.dev.last_use, gr.dev.clock, gr.dev.decay };
+    ggml_tensor * pf = ggml_custom_4d(ctx0, GGML_TYPE_I32, ggml_nelements(ids), 2, 1, 1, args, 7, nullptr, 1,
+        const_cast<char *>("ggml_internal_cache_prefetch"));
+    pf->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il_next;
+    pf->op_params[GGML_INTERNAL_OP_PARAMS + 1] = gr.n_slots;
+    pf->op_params[GGML_INTERNAL_OP_PARAMS + 2] = moe_cache_lru::n_class;
+    pf->op_params[GGML_INTERNAL_OP_PARAMS + 3] = il_cur;
+    ggml_backend_t backend = pimpl->backend(il_next);
+    if (!ggml_backend_supports_op(backend, pf)) {
+        return;
+    }
+    ggml_backend_sched_set_tensor_backend(g.sched, pf, backend);
+    ggml_build_forward_expand(g.gf, pf);
+
+    ggml_tensor * filled = pf;
+    int pf_seq = 1;
+    ggml_tensor * ws[] = { up_next, down_next };
+    for (ggml_tensor * w : ws) {
+        if (w == nullptr) {
+            continue;
+        }
+        ggml_tensor * cached = pimpl->get_experts(w, il_next);
+        if (cached == nullptr) {
+            return;
+        }
+        filled = pimpl->build_fill(ctx0, w, cached, filled);
+        filled->op_params[GGML_INTERNAL_OP_PARAMS + 3] = pf_seq++; // 1 = wait ctx.stream(), 2 = chain on as.streams[0]
+        ggml_backend_sched_set_tensor_backend(g.sched, filled, backend);
+    }
+    ggml_build_forward_expand(g.gf, filled);
+}
+
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
         ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const {
     GGML_ASSERT(lookup.slots != nullptr);

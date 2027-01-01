@@ -446,6 +446,155 @@ static __global__ void cache_book(const cache_state st, const int il) {
     }
 }
 
+// non-polluting speculative prefetch assign for layer il_next (triggered from layer il_skip):
+// - skips experts already resident in map[il_next] (only emits true predicted cold misses)
+// - skips slots belonging to active layer il_skip or other predicted experts of il_next
+// - leaves crf, last_use, clock, and counters completely untouched
+// - moves prefetched slot to class 0 so wrong prefetches evict first without polluting hot classes
+static __device__ int32_t cache_victim_skip(const cache_state & st, const int il_skip, const int il_next, const int32_t * s_sel, const int lane) {
+    int32_t s     = -1;
+    int64_t score = -1;
+    bool    empty = false;
+    if (lane < st.n_class) {
+        for (s = st.head[lane]; s >= 0; s = st.next[s]) {
+            const int32_t key = st.key_of[s];
+            if (key < 0) {
+                break;
+            }
+            const int kl = key / st.n_expert;
+            const int ke = key % st.n_expert;
+            if (kl != il_skip && (kl != il_next || s_sel[ke] == 0)) {
+                break;
+            }
+        }
+        if (s >= 0) {
+            const int32_t key = st.key_of[s];
+            empty = key < 0;
+            if (!empty) {
+                score = (st.clock[key / st.n_expert] - st.last_use[key]) << (st.n_class - 1 - lane);
+            }
+        }
+    }
+    const ggml_cuda_thread_mask_t m = ggml_cuda_ballot(empty);
+    if (m != 0) {
+        return ggml_cuda_shfl(s, __ffsll((long long) m) - 1);
+    }
+    int src = lane;
+#pragma unroll
+    for (int offset = ggml_cuda_get_physical_warp_size()/2; offset > 0; offset >>= 1) {
+        const int64_t score_o = ggml_cuda_shfl_xor(score, offset);
+        const int     src_o   = ggml_cuda_shfl_xor(src,   offset);
+        if (score_o > score || (score_o == score && src_o < src)) {
+            score = score_o;
+            src   = src_o;
+        }
+    }
+    s = ggml_cuda_shfl(s, src);
+    return score < 0 ? -1 : s;
+}
+
+static __global__ void cache_prefetch(
+        const int32_t * ids_ptr, int32_t * dst_ptr, const cache_state st,
+        const int il_skip, const int il_next, const int n_ids) {
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    extern __shared__ int32_t smem[];
+    int32_t * s_sel  = smem;                 // [n_expert] 1 if predicted for il_next
+    int32_t * s_miss = s_sel + st.n_expert;  // [n_ids] unique predicted cold misses
+    int32_t * s_pos  = s_miss + n_ids;       // [n_ids] output slot index
+    __shared__ int n_miss;
+
+    int32_t * map = st.map + (int64_t) il_next*st.n_expert;
+
+    for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
+        s_sel[e] = 0;
+    }
+    for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
+        dst[i]         = 0;
+        dst[n_ids + i] = -1;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int nm = 0;
+        for (int i = 0; i < n_ids; ++i) {
+            const int32_t e = ids[i];
+            if (e < 0 || e >= st.n_expert || s_sel[e]) {
+                continue;
+            }
+            s_sel[e] = 1;
+            if (map[e] < 0) {
+                s_miss[nm] = e;
+                s_pos[nm]  = i;
+                nm++;
+            }
+        }
+        // sort misses in expert order
+        for (int i = 1; i < nm; ++i) {
+            const int32_t me = s_miss[i];
+            const int32_t mp = s_pos[i];
+            int j = i;
+            while (j > 0 && s_miss[j - 1] > me) {
+                s_miss[j] = s_miss[j - 1];
+                s_pos[j]  = s_pos[j - 1];
+                j--;
+            }
+            s_miss[j] = me;
+            s_pos[j]  = mp;
+        }
+        n_miss = nm;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < ggml_cuda_get_physical_warp_size()) {
+        const int lane = threadIdx.x;
+        for (int i = 0; i < n_miss; ++i) {
+            const int32_t e = s_miss[i];
+            const int32_t v = cache_victim_skip(st, il_skip, il_next, s_sel, lane);
+            if (lane == 0 && v >= 0) {
+                if (st.key_of[v] >= 0) {
+                    st.map[st.key_of[v]] = -1;
+                } else {
+                    (*st.n_filled)++;
+                }
+                st.key_of[v] = il_next*st.n_expert + e;
+                map[e]       = v;
+                // Keep speculative entries in class 0 without touching crf/last_use
+                cache_move(st, v, 0);
+                dst[s_pos[i]]         = v;
+                dst[n_ids + s_pos[i]] = e;
+            }
+            __syncwarp();
+        }
+    }
+}
+
+static size_t ggml_cuda_internal_cache_prefetch_smem(const ggml_tensor * op) {
+    return (op->src[3]->ne[0] + 2*ggml_nelements(op->src[0]))*sizeof(int32_t);
+}
+
+static bool ggml_cuda_internal_cache_prefetch_supported(const ggml_tensor * op) {
+    const ggml_tensor * ids = op->src[0];
+    if (ids == nullptr || op->src[1] == nullptr || !cache_state_supported(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6])) {
+        return false;
+    }
+    const int64_t n_ids = ggml_nelements(ids);
+    return ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
+        op->ne[0] == n_ids && op->ne[1] == 2 && n_ids > 0 &&
+        ggml_cuda_internal_cache_prefetch_smem(op) <= CUDA_CACHE_MAX_SMEM;
+}
+
+static void ggml_cuda_internal_cache_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * ids     = dst->src[0];
+    const int32_t       il_next = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int32_t       il_skip = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+    const cache_state   st      = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
+    const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_prefetch_smem(dst), ctx.stream());
+    ggml_cuda_kernel_launch(cache_prefetch, launch_params,
+        (const int32_t *) ids->data, (int32_t *) dst->data, st, il_skip, il_next, (int) ggml_nelements(ids));
+}
+
 // ggml_internal_cache_assign: give a cache slot to each selected expert of a layer
 // args: ids I32 [n_used, n_tokens]: the selected experts, in [0, n_expert), then map, lru, crf, last_use, clock, decay, and carry for a share
 // params: layer, n_slots, n_class, and for a share: the share of the misses in 1/65536, n_zero
@@ -648,7 +797,12 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
 #if defined(GGML_USE_HIP)
     if (!as.fills.empty() && as.streams[0] != nullptr) {
-        cache_stream_wait(as, ctx.stream(), as.streams[0]);
+        if (as.hip_fill_ev != nullptr) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.hip_fill_ev, 0));
+            as.hip_fill_ev = nullptr;
+        } else {
+            cache_stream_wait(as, ctx.stream(), as.streams[0]);
+        }
     }
 #else
     for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
@@ -667,6 +821,7 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     const char        * host = ggml_cuda_internal_cache_fill_host(dst);
     GGML_ASSERT(host != nullptr);
 
+#ifndef GGML_USE_HIP
     // a copy to the rows of an open copy runs after it
     for (const ggml_tensor * open : as.fills) {
         if (cache_overlap(open->src[1], rows)) {
@@ -674,24 +829,52 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
             break;
         }
     }
+#endif
 
 #ifdef GGML_USE_HIP
-    // single high-priority fill stream avoids ACE queue oversubscription and cross-stream event aliasing on HIP
+    const bool is_pf = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] != 0;
+    const bool pf_last = is_pf && (dst->op_params[GGML_INTERNAL_OP_PARAMS + 4] != 0);
+    static const int pf_blocks = []() {
+        const char * e = getenv("H1_PREF_BLK");
+        const int v = e ? atoi(e) : 2;
+        return v > 0 ? v : 2;
+    }();
     cudaStream_t stream = cache_side_stream(as, 0);
-    if (as.fills.empty() || dst->src[0] != as.fills.back()) {
-        cache_stream_wait(as, stream, ctx.stream());
+    if (is_pf) {
+        if (dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] == 1) {
+            cache_stream_wait(as, stream, ctx.stream());
+        }
+        as.hip_pf_pending = true;
+    } else {
+        if (as.fills.empty() || dst->src[0] != as.fills.back()) {
+            cache_stream_wait(as, stream, ctx.stream());
+        }
+        as.fills.push_back(dst);
     }
-    as.fills.push_back(dst);
+    const int n_blocks = is_pf ? pf_blocks : CUDA_CACHE_FILL_BLOCKS;
 #else
     cudaStream_t stream = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
     cache_stream_wait(as, stream, ctx.stream());
     as.fills.push_back(dst);
+    const int n_blocks = CUDA_CACHE_FILL_BLOCKS;
 #endif // GGML_USE_HIP
 
     // the result is the list, in place
-    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, stream);
+    const ggml_cuda_kernel_launch_params launch_params(dim3(n_blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, stream);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+#ifdef GGML_USE_HIP
+    static const bool h1_pf_on = []() {
+        const char * e = getenv("H1_PREF_K");
+        return e && atoi(e) > 0;
+    }();
+    if (h1_pf_on && !is_pf) {
+        cudaEvent_t ev = cache_hip_acquire_event(as, stream);
+        CUDA_CHECK(cudaEventRecord(ev, stream));
+        as.hip_fill_ev = ev;
+    }
+    (void) pf_last;
+#endif
 }
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
@@ -1070,7 +1253,11 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
 }
 
 bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx) {
-    return !ctx.internal_async->fills.empty() || !ctx.internal_async->books.empty() || !ctx.internal_async->calls.empty();
+    return !ctx.internal_async->fills.empty() || !ctx.internal_async->books.empty() || !ctx.internal_async->calls.empty()
+#if defined(GGML_USE_HIP)
+        || ctx.internal_async->hip_pf_pending
+#endif
+        ;
 }
 
 void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
@@ -1139,6 +1326,11 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
     }
 #if defined(GGML_USE_HIP)
     if (node == nullptr) {
+        if (as.hip_pf_pending && as.streams[0] != nullptr) {
+            cache_stream_wait(as, ctx.stream(), as.streams[0]);
+            as.hip_pf_pending = false;
+        }
+        as.hip_fill_ev = nullptr;
         // end of graph/chunk capture or eager compute; captured events may be reused on the next capture
         as.hip_capture_idx = 0;
     }
@@ -1188,7 +1380,8 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
-    { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
+    { "ggml_internal_cache_assign",   ggml_cuda_internal_cache_assign_supported,   ggml_cuda_internal_cache_assign   },
+    { "ggml_internal_cache_prefetch", ggml_cuda_internal_cache_prefetch_supported, ggml_cuda_internal_cache_prefetch },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
     { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },

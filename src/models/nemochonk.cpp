@@ -1,6 +1,8 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
+static thread_local std::function<void(ggml_tensor *)> on_shared;
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -248,6 +250,25 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
+    static const int h1_pref_k = []() {
+        const char * e = getenv("H1_PREF_K");
+        return e ? atoi(e) : 0;
+    }();
+    static const bool h1_pref_ms = []() {
+        const char * e = getenv("H1_PREF_MODE");
+        return !(e && strcmp(e, "m") == 0);
+    }();
+    auto h1_emit_pref = [&](ggml_tensor * st_approx, int il_cur, int il_next) {
+        const auto & ln = model.layers[il_next];
+        auto * sum = build_lora_mm(ln.hc_moe_read, st_approx);
+        auto * x_a = build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), ln.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il_next);
+        auto * lg  = build_lora_mm(ln.ffn_gate_inp, x_a);
+        auto * pr  = ggml_sigmoid(ctx0, lg);
+        auto * sp  = ln.ffn_exp_probs_b ? ggml_add(ctx0, pr, ln.ffn_exp_probs_b) : pr;
+        const int k = std::min<int>(h1_pref_k, (int) hparams.n_expert_used(il_next));
+        auto * tk  = ggml_argsort_top_k(ctx0, sp, k);
+        moe_cache->build_prefetch(*this, il_cur, il_next, tk, ln.ffn_up_exps, ln.ffn_down_exps);
+    };
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
@@ -260,10 +281,25 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         };
         if (l.hc_moe_read) {
             auto * shortcut = read(l.hc_moe_read, l.ffn_pre_exp_norm, il);
+            const bool do_pref = h1_pref_k > 0 && moe_cache != nullptr && n_tokens == 1 && il + 1 < n_layer && model.layers[il + 1].hc_moe_read != nullptr;
+            ggml_tensor * st_m = nullptr;
+            on_shared = (do_pref && h1_pref_ms) ? std::function<void(ggml_tensor *)>([&](ggml_tensor * sh) {
+                auto * w_f = ggml_reshape_2d(ctx0, l.hc_ffn_write, 1, n_stream);
+                auto * u_s = ggml_reshape_2d(ctx0, sh, 1, n_embd*n_tokens);
+                auto * st_ms = ggml_add(ctx0, st_m, build_lora_mm(w_f, u_s));
+                h1_emit_pref(st_ms, il, il + 1);
+            }) : std::function<void(ggml_tensor *)>{};
             auto * cur = build_moe(shortcut, il, [&]() {
                 build_attn_step();
+                if (do_pref) {
+                    st_m = build_lora_mm(l.hc_ffn_mix, streams);
+                    if (!h1_pref_ms) {
+                        h1_emit_pref(st_m, il, il + 1);
+                    }
+                }
                 return read(l.hc_ffn_read, l.ffn_norm, il);
             });
+            on_shared = {};
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         } else {
             build_attn_step();
@@ -333,6 +369,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * routed, int 
                 nullptr,
                 LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
         ggml_build_forward_expand(gf, shared);
+        if (on_shared) {
+            on_shared(shared);
+        }
     };
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,  nullptr,

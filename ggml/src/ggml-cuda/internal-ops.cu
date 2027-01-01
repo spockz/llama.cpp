@@ -75,6 +75,13 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 #define CUDA_CACHE_MAX_SMEM (32*1024)
 #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
 
+// H1 profiling counters (device-side, dumped in ~ggml_cuda_internal_async or on exit when H1_COUNTERS is set):
+// [0]=demand_hits, [1]=demand_misses, [2]=pf_issued, [3]=pf_skipped_hit, [4]=pf_evicted_unused, [5]=pf_used_by_demand
+#define H1_PF_FLAG_MAX 16384
+__device__ unsigned long long g_h1_cnt[6] = {};
+__device__ unsigned char      g_h1_pf_flag[H1_PF_FLAG_MAX] = {};
+static const bool g_h1_cnt_en = getenv("H1_COUNTERS") != nullptr;
+
 static_assert(CUDA_CACHE_FILL_STREAMS + 2 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
 
 struct cache_state {
@@ -304,6 +311,10 @@ static __global__ void cache_assign(
             if (s < 0) {
                 s_miss[n++] = k;
             } else {
+                if (s < H1_PF_FLAG_MAX && g_h1_pf_flag[s]) {
+                    g_h1_pf_flag[s] = 0;
+                    atomicAdd(&g_h1_cnt[5], 1ULL); // pf_used_by_demand
+                }
                 st.log[3 + 2*n_hit + 0] = s_uniq[k];
                 st.log[3 + 2*n_hit + 1] = s;
                 n_hit++;
@@ -383,6 +394,13 @@ static __global__ void cache_assign(
             const int32_t e = s_uniq[k];
             const int32_t v = cache_victim(st, il, s_slot, lane);
             if (lane == 0 && v >= 0) {
+                if (v < H1_PF_FLAG_MAX && g_h1_pf_flag[v]) {
+                    atomicAdd(&g_h1_cnt[4], 1ULL); // pf_evicted_unused
+                }
+                if (v < H1_PF_FLAG_MAX) {
+                    g_h1_pf_flag[v] = 1;
+                }
+                atomicAdd(&g_h1_cnt[2], 1ULL); // pf_issued
                 if (st.key_of[v] >= 0) {
                     st.map[st.key_of[v]] = -1;
                 } else {
@@ -418,6 +436,8 @@ static __global__ void cache_assign(
         st.log[0] = n_uniq - n_miss;
         st.log[1] = n_miss - n_host;
         st.log[2] = n_tokens;
+        atomicAdd(&g_h1_cnt[0], (unsigned long long)(n_uniq - n_miss));
+        atomicAdd(&g_h1_cnt[1], (unsigned long long)(n_miss - n_host));
     }
 }
 
@@ -528,6 +548,8 @@ static __global__ void cache_prefetch(
                 s_miss[nm] = e;
                 s_pos[nm]  = i;
                 nm++;
+            } else {
+                atomicAdd(&g_h1_cnt[3], 1ULL); // pf_skipped_hit
             }
         }
         // sort misses in expert order
@@ -553,6 +575,10 @@ static __global__ void cache_prefetch(
             const int32_t e = s_miss[i];
             const int32_t v = cache_victim_skip(st, il_skip, il_next, s_sel, lane);
             if (lane == 0 && v >= 0) {
+                if (v < H1_PF_FLAG_MAX && g_h1_pf_flag[v]) {
+                    g_h1_pf_flag[v] = 0;
+                    atomicAdd(&g_h1_cnt[4], 1ULL); // pf_evicted_unused
+                }
                 if (st.key_of[v] >= 0) {
                     st.map[st.key_of[v]] = -1;
                 } else {
@@ -1230,7 +1256,30 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
 }
 #endif // !defined(GGML_USE_MUSA)
 
+static void h1_dump_counters() {
+    if (!g_h1_cnt_en) {
+        return;
+    }
+    unsigned long long h[6] = {};
+    #if defined(GGML_USE_HIP)
+    if (hipMemcpyFromSymbol(h, HIP_SYMBOL(g_h1_cnt), sizeof(h), 0, hipMemcpyDeviceToHost) != hipSuccess) {
+#else
+    if (cudaMemcpyFromSymbol(h, g_h1_cnt, sizeof(h), 0, cudaMemcpyDeviceToHost) != cudaSuccess) {
+#endif
+        (void) cudaGetLastError();
+        return;
+    }
+    const char * fn = getenv("H1_COUNTERS");
+    FILE * fp = (fn && *fn) ? fopen(fn, "w") : stderr;
+    if (fp) {
+        fprintf(fp, "demand_hits=%llu demand_misses=%llu pf_issued=%llu pf_skipped_hit=%llu pf_evicted_unused=%llu pf_used_by_demand=%llu\n",
+                h[0], h[1], h[2], h[3], h[4], h[5]);
+        if (fp != stderr) fclose(fp);
+    }
+}
+
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+    h1_dump_counters();
 #if defined(GGML_USE_HIP)
     for (cudaEvent_t ev : hip_events) {
         CUDA_CHECK(cudaEventDestroy(ev));

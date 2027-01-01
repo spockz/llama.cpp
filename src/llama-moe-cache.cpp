@@ -3120,7 +3120,11 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
                 continue;
             }
             filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w, il), filled);
+            filled->op_params[GGML_INTERNAL_OP_PARAMS + 4] = 0;
             ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
+        }
+        if (filled != assign) {
+            filled->op_params[GGML_INTERNAL_OP_PARAMS + 4] = 1;
         }
 
         // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map

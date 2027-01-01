@@ -281,7 +281,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         };
         if (l.hc_moe_read) {
             auto * shortcut = read(l.hc_moe_read, l.ffn_pre_exp_norm, il);
-            const bool do_pref = h1_pref_k > 0 && moe_cache != nullptr && n_tokens == 1 && il + 1 < n_layer && model.layers[il + 1].hc_moe_read != nullptr;
+            static const bool h1_skip_bad = []() { const char * e = getenv("H1_PREF_SKIP_BAD"); return e && atoi(e) != 0; }();
+            const bool bad_next = h1_skip_bad && (il + 1 == 5 || il + 1 == 14);
+            const bool do_pref = h1_pref_k > 0 && !bad_next && moe_cache != nullptr && n_tokens == 1 && il + 1 < n_layer && model.layers[il + 1].hc_moe_read != nullptr;
             ggml_tensor * st_m = nullptr;
             on_shared = (do_pref && h1_pref_ms) ? std::function<void(ggml_tensor *)>([&](ggml_tensor * sh) {
                 auto * w_f = ggml_reshape_2d(ctx0, l.hc_ffn_write, 1, n_stream);

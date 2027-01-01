@@ -868,7 +868,8 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
         const char * e = getenv("H1_PREF_K");
         return e && atoi(e) > 0;
     }();
-    if (h1_pf_on && !is_pf) {
+    const bool is_last = dst->op_params[GGML_INTERNAL_OP_PARAMS + 4] != 0;
+    if (h1_pf_on && !is_pf && is_last) {
         cudaEvent_t ev = cache_hip_acquire_event(as, stream);
         CUDA_CHECK(cudaEventRecord(ev, stream));
         as.hip_fill_ev = ev;
